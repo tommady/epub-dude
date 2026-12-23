@@ -4,8 +4,8 @@ use http::Uri;
 pub mod czbooksnet;
 
 pub trait Provider {
-    type Link: Default + TokenSink<Handle = ()> + Into<BookInfo>;
-    type Chapter: Default + TokenSink<Handle = ()> + Into<ChapterInfo>;
+    type Link: Default + TokenSink<Handle = ()> + TryInto<BookInfo, Error = anyhow::Error>;
+    type Chapter: Default + TokenSink<Handle = ()> + TryInto<ChapterInfo, Error = anyhow::Error>;
 }
 
 pub struct BookInfo {

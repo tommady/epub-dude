@@ -1,4 +1,4 @@
-use std::{env, fs::File, io::Cursor, str::FromStr, thread};
+use std::{env, fs::File, io::Cursor, thread};
 
 use anyhow::{Context, Result};
 use core::time;
@@ -48,10 +48,9 @@ fn main() {
                 std::process::exit(1);
             }
 
-            for u in &matches.free {
-                let url = Uri::from_str(u).expect("Parse Uri failed");
-                if let Err(e) = process_book(&url, &agent) {
-                    eprintln!("Failed to process {url}: {e}");
+            for url in &matches.free {
+                if let Err(e) = process_book(url, &agent) {
+                    eprintln!("Failed to process {url}: {e:#}");
                 }
             }
         }
@@ -172,10 +171,11 @@ fn send_to_djazz(
     Ok(())
 }
 
-fn process_book(uri: &Uri, agent: &Agent) -> Result<()> {
+fn process_book(url: &str, agent: &Agent) -> Result<()> {
+    let uri: Uri = url.parse().context("Invalid URL")?;
     match uri.host() {
         Some("czbooks.net") => {
-            process_book_with_provider::<fetch::czbooksnet::CzBooksProvider>(uri, agent)
+            process_book_with_provider::<fetch::czbooksnet::CzBooksProvider>(&uri, agent)
         }
         _ => anyhow::bail!("Unsupported domain: {uri}"),
     }
@@ -186,7 +186,7 @@ fn process_book_with_provider<P: fetch::Provider>(uri: &Uri, agent: &Agent) -> R
 
     book.epub_version(EpubVersion::V33);
 
-    let info: fetch::BookInfo = process::<P::Link>(agent, uri)?.into();
+    let info: fetch::BookInfo = process::<P::Link>(agent, uri)?.try_into()?;
 
     book.add_author(info.author);
     let title = info.title;
@@ -204,33 +204,19 @@ fn process_book_with_provider<P: fetch::Provider>(uri: &Uri, agent: &Agent) -> R
     bar.set_message(format!("Processing {title}"));
 
     for (i, item) in links.iter().enumerate() {
-        let content_result = process::<P::Chapter>(agent, item);
-
-        if let Err(e) = content_result {
-            bar.abandon_with_message(format!("Failed to process chapter: {e}"));
-            return Err(e);
-        }
-
-        let content_sink = content_result?;
-        let content: fetch::ChapterInfo = content_sink.into();
-        let chapter_title = content.title;
+        let content: fetch::ChapterInfo = process::<P::Chapter>(agent, item)
+            .and_then(TryInto::try_into)
+            .with_context(|| {
+                bar.abandon_with_message(format!("Failed to process chapter: {item}"));
+                format!("Failed to process chapter {item}")
+            })?;
+        let (chapter_title, xhtml) = render_chapter(&title, &content);
 
         book.add_content(
-            EpubContent::new(
-                format!("{i}.xhtml"),
-                Cursor::new(format!(
-                    r#"<?xml version="1.0" encoding="UTF-8"?>
-        <html xmlns="http://www.w3.org/1999/xhtml" xmlns:epub="http://www.idpf.org/2007/ops">
-        <body>
-        {}
-        </body>
-        </html>"#,
-                    content.text
-                )),
-            )
-            .title(chapter_title.clone())
-            .reftype(ReferenceType::Text)
-            .child(TocElement::new(format!("{i}.xhtml#1"), chapter_title)),
+            EpubContent::new(format!("{i}.xhtml"), Cursor::new(xhtml))
+                .title(chapter_title)
+                .reftype(ReferenceType::Text)
+                .child(TocElement::new(format!("{i}.xhtml#1"), chapter_title)),
         )?;
         bar.inc(1);
     }
@@ -254,7 +240,7 @@ fn process<T: Default + TokenSink<Handle = ()>>(agent: &Agent, path: &Uri) -> Re
     input.push_back(
         chunk
             .try_reinterpret()
-            .map_err(|e| anyhow::Error::msg(format!("try_reinterpret failed on:{e:?}")))?,
+            .map_err(|e| anyhow::Error::msg(format!("invalid UTF-8 at {path}: {e:?}")))?,
     );
 
     let sinker = T::default();
@@ -269,20 +255,53 @@ fn fetch_with_backoff(agent: &Agent, path: &Uri) -> Result<BodyReader<'static>> 
     let mut retries = 3;
     let mut delay = time::Duration::from_millis(3000);
 
-    while retries > 0 {
+    loop {
         match agent.get(path).call() {
             Ok(resp) => {
                 thread::sleep(time::Duration::from_millis(900));
                 return Ok(resp.into_body().into_reader());
             }
-            Err(ureq::Error::StatusCode(code)) if (400..=499).contains(&code) => {
+            Err(ureq::Error::StatusCode(400..=499)) if retries > 0 => {
                 thread::sleep(delay);
                 delay *= 2;
                 retries -= 1;
             }
-            Err(e) => return Err(anyhow::anyhow!(e)),
+            Err(e) => return Err(e.into()),
         }
     }
+}
 
-    Err(anyhow::anyhow!("max retries exceeded"))
+fn render_chapter<'a>(book: &str, chapter: &'a fetch::ChapterInfo) -> (&'a str, String) {
+    fn escape(s: &str) -> String {
+        s.replace('&', "&amp;")
+            .replace('<', "&lt;")
+            .replace('>', "&gt")
+    }
+
+    let heading = chapter.title.trim();
+    let title = heading
+        .strip_prefix(book)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or(heading);
+    let text = chapter.text.trim_matches('\n');
+    let text = match text.split_once('\n') {
+        Some((first, rest)) if first.trim() == title || first.trim() == heading => {
+            rest.trim_start_matches('\n')
+        }
+        _ => text,
+    };
+    let escaped = escape(title);
+    let body = escape(text)
+        .replace("\n\n", "</p><p>")
+        .replace('\n', "<br />");
+    let xhtml = format!(
+        r#"<?xml version="1.0" encoding="UTF-8"?>
+        <html xmlns="http://www.w3.org/1999/xhtml" xmlns:epub="http://www.idpf.org/2007/ops">
+        <head><title>{escaped}</title></head>
+        <body><h1>{escaped}</h1><p>{body}</p></body>
+        </html>"#
+    );
+
+    (title, xhtml)
 }
