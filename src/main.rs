@@ -6,6 +6,8 @@ use http::Uri;
 use indicatif::{ProgressBar, ProgressStyle};
 use ureq::{Agent, unversioned::multipart::Form};
 
+use crate::fetch::Fetcher;
+
 mod fetch;
 
 fn main() {
@@ -20,88 +22,122 @@ fn main() {
     let command = &args[1];
 
     match command.as_str() {
-        "fetch" => {
-            let mut opts = getopts::Options::new();
-            opts.optflag("h", "help", "print this help menu");
-
-            let matches = match opts.parse(&args[2..]) {
-                Ok(m) => m,
-                Err(f) => {
-                    eprintln!("{f}");
-                    std::process::exit(1);
-                }
-            };
-
-            if matches.opt_present("h") {
-                let brief = format!("Usage: {} fetch [options] <URL>...", args[0]);
-                print!("{}", opts.usage(&brief));
-                return;
-            }
-
-            if matches.free.is_empty() {
-                eprintln!("Error: Missing URL for fetch command");
-                std::process::exit(1);
-            }
-
-            let mut failed = false;
-            for url in &matches.free {
-                if let Err(e) = process_book(url, &agent) {
-                    eprintln!("Failed to process {url}: {e:#}");
-                    failed = true;
-                }
-            }
-            if failed {
-                std::process::exit(1);
-            }
-        }
-        "send" => {
-            let mut opts = getopts::Options::new();
-            opts.optflag("h", "help", "print this help menu");
-            opts.optopt("k", "key", "4-character key for send.djazz.se", "KEY");
-            opts.optflag("", "no-kepubify", "disable Kepubify conversion (Kobo only)");
-            opts.optflag(
-                "",
-                "no-kindlegen",
-                "disable KindleGen conversion (Kindle only)",
-            );
-
-            let matches = match opts.parse(&args[2..]) {
-                Ok(m) => m,
-                Err(f) => {
-                    eprintln!("{f}");
-                    std::process::exit(1);
-                }
-            };
-
-            if matches.opt_present("h") {
-                let brief = format!("Usage: {} send [options] <FILE.epub>...", args[0]);
-                print!("{}", opts.usage(&brief));
-                return;
-            }
-
-            let Some(key) = matches.opt_str("k") else {
-                eprintln!("Error: -k/--key is required for the send command");
-                std::process::exit(1);
-            };
-
-            if matches.free.is_empty() {
-                eprintln!("Error: Missing file path for send command");
-                std::process::exit(1);
-            }
-
-            let kepubify = !matches.opt_present("no-kepubify");
-            let kindlegen = !matches.opt_present("no-kindlegen");
-
-            for file in &matches.free {
-                if let Err(e) = send_to_djazz(&agent, file, &key, kepubify, kindlegen) {
-                    eprintln!("Failed to send {file}: {e}");
-                }
-            }
-        }
+        "fetch" => run_fetch(&args, &agent),
+        "send" => run_send(&args, &agent),
         _ => {
             eprintln!("Unknown command: {command}");
             print_usage(&args[0]);
             std::process::exit(1);
+        }
+    }
+}
+
+fn run_fetch(args: &[String], agent: &Agent) {
+    let mut opts = getopts::Options::new();
+    opts.optflag("h", "help", "print this help menu");
+
+    opts.optopt(
+        "i",
+        "interval-ms",
+        "Initial chapter interval in milliseconds (default 900)",
+        "MS",
+    );
+    opts.optopt(
+        "d",
+        "retry-delay-secs",
+        "Initial HTTP 429 retry delay in seconds (default 30)",
+        "SECS",
+    );
+
+    let matches = match opts.parse(&args[2..]) {
+        Ok(m) => m,
+        Err(f) => {
+            eprintln!("{f}");
+            std::process::exit(1);
+        }
+    };
+
+    if matches.opt_present("h") {
+        let brief = format!("Usage: {} fetch [options] <URL>...", args[0]);
+        print!("{}", opts.usage(&brief));
+        return;
+    }
+
+    let positive = |name: &str, default: u64| match matches.opt_get_default(name, default) {
+        Ok(n) if n > 0 => n,
+        _ => {
+            eprintln!("--{name} must be a positive integer");
+            std::process::exit(1);
+        }
+    };
+    let interval = Duration::from_millis(positive("interval-ms", 900));
+    let retry_delay = Duration::from_secs(positive("retry-delay-secs", 30));
+
+    if matches.free.is_empty() {
+        eprintln!("Error: Missing URL for fetch command");
+        std::process::exit(1);
+    }
+
+    let mut failed = false;
+    for url in &matches.free {
+        let mut fetcher = Fetcher {
+            agent,
+            bar: &ProgressBar::new_spinner(),
+            interval,
+            retry_delay,
+        };
+
+        if let Err(e) = process_book(url, &mut fetcher) {
+            eprintln!("Failed to process {url}: {e:#}");
+            failed = true;
+        }
+    }
+    if failed {
+        std::process::exit(1);
+    }
+}
+
+fn run_send(args: &[String], agent: &Agent) {
+    let mut opts = getopts::Options::new();
+    opts.optflag("h", "help", "print this help menu");
+    opts.optopt("k", "key", "4-character key for send.djazz.se", "KEY");
+    opts.optflag("", "no-kepubify", "disable Kepubify conversion (Kobo only)");
+    opts.optflag(
+        "",
+        "no-kindlegen",
+        "disable KindleGen conversion (Kindle only)",
+    );
+
+    let matches = match opts.parse(&args[2..]) {
+        Ok(m) => m,
+        Err(f) => {
+            eprintln!("{f}");
+            std::process::exit(1);
+        }
+    };
+
+    if matches.opt_present("h") {
+        let brief = format!("Usage: {} send [options] <FILE.epub>...", args[0]);
+        print!("{}", opts.usage(&brief));
+        return;
+    }
+
+    let Some(key) = matches.opt_str("k") else {
+        eprintln!("Error: -k/--key is required for the send command");
+        std::process::exit(1);
+    };
+
+    if matches.free.is_empty() {
+        eprintln!("Error: Missing file path for send command");
+        std::process::exit(1);
+    }
+
+    let kepubify = !matches.opt_present("no-kepubify");
+    let kindlegen = !matches.opt_present("no-kindlegen");
+
+    for file in &matches.free {
+        if let Err(e) = send_to_djazz(agent, file, &key, kepubify, kindlegen) {
+            eprintln!("Failed to send {file}: {e}");
         }
     }
 }
@@ -171,27 +207,19 @@ fn send_to_djazz(
     Ok(())
 }
 
-fn process_book(url: &str, agent: &Agent) -> Result<()> {
+fn process_book(url: &str, fetcher: &mut Fetcher) -> Result<()> {
     let uri: Uri = url.parse().context("Invalid URL")?;
     match uri.host() {
         Some("czbooks.net") => {
-            process_book_with_provider::<fetch::czbooksnet::CzBooksProvider>(&uri, agent)
+            process_book_with_provider::<fetch::czbooksnet::CzBooksProvider>(&uri, fetcher)
         }
         _ => bail!("Unsupported domain: {uri}"),
     }
 }
 
-fn process_book_with_provider<P: fetch::Provider>(uri: &Uri, agent: &Agent) -> Result<()> {
+fn process_book_with_provider<P: fetch::Provider>(uri: &Uri, fetcher: &mut Fetcher) -> Result<()> {
     let mut book = EpubBuilder::new(ZipCommand::new()?)?;
-
     book.epub_version(EpubVersion::V33);
-
-    let bar = ProgressBar::new_spinner();
-    let mut fetcher = fetch::Fetcher {
-        agent,
-        bar: &bar,
-        interval: Duration::from_millis(900),
-    };
     let info: fetch::BookInfo = fetcher.process::<P::Link>(uri)?.try_into()?;
 
     book.add_author(info.author);
@@ -199,15 +227,15 @@ fn process_book_with_provider<P: fetch::Provider>(uri: &Uri, agent: &Agent) -> R
     book.set_title(title.clone());
     let links = info.links;
 
-    bar.set_length(links.len() as u64);
-    bar.set_style(
+    fetcher.bar.set_length(links.len() as u64);
+    fetcher.bar.set_style(
         ProgressStyle::default_bar()
             .template(
                 "{spinner:.green} [{elapsed_precise}] [{bar:40.cyan/blue}] {pos}/{len} ({eta}) {msg}",
             )?
             .progress_chars("#>-"),
     );
-    bar.set_message(format!("Processing {title}"));
+    fetcher.bar.set_message(format!("Processing {title}"));
 
     for (i, item) in links.iter().enumerate() {
         thread::sleep(fetcher.interval);
@@ -215,7 +243,7 @@ fn process_book_with_provider<P: fetch::Provider>(uri: &Uri, agent: &Agent) -> R
             .process::<P::Chapter>(item)
             .and_then(TryInto::try_into)
             .with_context(|| {
-                bar.finish_and_clear();
+                fetcher.bar.finish_and_clear();
                 format!("Failed to process chapter {item}")
             })?;
         let (chapter_title, xhtml) = render_chapter(&title, &content);
@@ -225,10 +253,10 @@ fn process_book_with_provider<P: fetch::Provider>(uri: &Uri, agent: &Agent) -> R
                 .title(chapter_title)
                 .reftype(ReferenceType::Text),
         )?;
-        bar.inc(1);
+        fetcher.bar.inc(1);
     }
 
-    bar.finish_with_message("Done");
+    fetcher.bar.finish_with_message("Done");
     book.inline_toc();
 
     let mut output_file = File::create(format!("{title}.epub"))?;

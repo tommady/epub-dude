@@ -31,6 +31,7 @@ pub struct Fetcher<'a> {
     pub agent: &'a Agent,
     pub bar: &'a ProgressBar,
     pub interval: Duration,
+    pub retry_delay: Duration,
 }
 
 impl Fetcher<'_> {
@@ -72,10 +73,11 @@ impl Fetcher<'_> {
 
             let base = match status {
                 429 => {
-                    self.interval = (self.interval * 2).min(Duration::from_secs(5));
-                    30
+                    let cap = Duration::from_secs(5).max(self.interval);
+                    self.interval = (self.interval * 2).min(cap);
+                    self.retry_delay
                 }
-                408 | 500 | 502..=504 => 3,
+                408 | 500 | 502..=504 => Duration::from_secs(3),
                 _ => return Err(ureq::Error::StatusCode(status).into()),
             };
 
@@ -83,7 +85,7 @@ impl Fetcher<'_> {
                 bail!("HTTP {status} after {retries} retries")
             }
 
-            let delay = Duration::from_secs(base << retries).max(self.interval);
+            let delay = base.saturating_mul(2_u32.pow(retries)).max(self.interval);
             retries += 1;
 
             self.bar.suspend(|| {
