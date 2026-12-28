@@ -1,6 +1,6 @@
-use std::{env, fs::File, io::Cursor, thread};
+use std::{env, fs::File, io::Cursor, thread, time::Duration};
 
-use anyhow::{Context, Result};
+use anyhow::{Context, Result, bail};
 use core::time;
 use epub_builder::{EpubBuilder, EpubContent, EpubVersion, ReferenceType, TocElement, ZipCommand};
 use html5ever::{
@@ -48,10 +48,15 @@ fn main() {
                 std::process::exit(1);
             }
 
+            let mut failed = false;
             for url in &matches.free {
                 if let Err(e) = process_book(url, &agent) {
                     eprintln!("Failed to process {url}: {e:#}");
+                    failed = true;
                 }
+            }
+            if failed {
+                std::process::exit(1);
             }
         }
         "send" => {
@@ -177,7 +182,7 @@ fn process_book(url: &str, agent: &Agent) -> Result<()> {
         Some("czbooks.net") => {
             process_book_with_provider::<fetch::czbooksnet::CzBooksProvider>(&uri, agent)
         }
-        _ => anyhow::bail!("Unsupported domain: {uri}"),
+        _ => bail!("Unsupported domain: {uri}"),
     }
 }
 
@@ -186,6 +191,12 @@ fn process_book_with_provider<P: fetch::Provider>(uri: &Uri, agent: &Agent) -> R
 
     book.epub_version(EpubVersion::V33);
 
+    let bar = ProgressBar::new_spinner();
+    let mut fetcher = fetch::Fetcher {
+        agent,
+        bar: &bar,
+        interval: Duration::from_millis(900),
+    };
     let info: fetch::BookInfo = process::<P::Link>(agent, uri)?.try_into()?;
 
     book.add_author(info.author);
@@ -193,7 +204,7 @@ fn process_book_with_provider<P: fetch::Provider>(uri: &Uri, agent: &Agent) -> R
     book.set_title(title.clone());
     let links = info.links;
 
-    let bar = ProgressBar::new(links.len() as u64);
+    bar.set_length(links.len() as u64);
     bar.set_style(
         ProgressStyle::default_bar()
             .template(
@@ -204,10 +215,12 @@ fn process_book_with_provider<P: fetch::Provider>(uri: &Uri, agent: &Agent) -> R
     bar.set_message(format!("Processing {title}"));
 
     for (i, item) in links.iter().enumerate() {
-        let content: fetch::ChapterInfo = process::<P::Chapter>(agent, item)
+        thread::sleep(fetcher.interval);
+        let content: fetch::ChapterInfo = fetcher
+            .process::<P::Chapter>(item)
             .and_then(TryInto::try_into)
             .with_context(|| {
-                bar.abandon_with_message(format!("Failed to process chapter: {item}"));
+                bar.finish_and_clear();
                 format!("Failed to process chapter {item}")
             })?;
         let (chapter_title, xhtml) = render_chapter(&title, &content);
@@ -253,7 +266,7 @@ fn process<T: Default + TokenSink<Handle = ()>>(agent: &Agent, path: &Uri) -> Re
 
 fn fetch_with_backoff(agent: &Agent, path: &Uri) -> Result<BodyReader<'static>> {
     let mut retries = 3;
-    let mut delay = time::Duration::from_millis(3000);
+    let mut delay = time::Duration::from_secs(3);
 
     loop {
         match agent.get(path).call() {
@@ -263,7 +276,7 @@ fn fetch_with_backoff(agent: &Agent, path: &Uri) -> Result<BodyReader<'static>> 
             }
             Err(ureq::Error::StatusCode(400..=499)) if retries > 0 => {
                 thread::sleep(delay);
-                delay *= 2;
+                delay *= 3;
                 retries -= 1;
             }
             Err(e) => return Err(e.into()),
