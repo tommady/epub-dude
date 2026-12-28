@@ -136,7 +136,7 @@ fn run_send(args: &[String], agent: &Agent) {
     let kindlegen = !matches.opt_present("no-kindlegen");
 
     for file in &matches.free {
-        if let Err(e) = send_to_djazz(agent, file, &key, kepubify, kindlegen) {
+        if let Err(e) = send_to_bookdrop(agent, file, &key, kepubify, kindlegen) {
             eprintln!("Failed to send {file}: {e}");
         }
     }
@@ -154,7 +154,7 @@ fn print_usage(program: &str) {
     println!("Run `{program} <command> --help` for more information on a command.");
 }
 
-fn send_to_djazz(
+fn send_to_bookdrop(
     agent: &Agent,
     epub_path: &str,
     key: &str,
@@ -177,17 +177,25 @@ fn send_to_djazz(
         .file("file", epub_path)
         .context("Failed to attach file to multipart form")?;
 
-    let response_result = agent.post("https://send.djazz.se/upload").send(form);
+    let response_result = agent
+        .post("https://bookdrop.cc/upload")
+        .header("X-Requested-With", "XMLHttpRequest")
+        .config()
+        .max_redirects(0)
+        .http_status_as_error(false)
+        .build()
+        .send(form)
+        .context("bookdrop upload failed");
 
     let mut response = match response_result {
         Ok(resp) => resp,
         Err(e) => {
             let error_msg = e.to_string();
-            // The djazz server sends a malformed 100-continue response *after* receiving the body.
+            // The bookdrop server sends a malformed 100-continue response *after* receiving the body.
             // ureq strictly crashes on this, but the file was actually uploaded.
             if error_msg.contains("received headers with 100-continue response") {
                 println!(
-                    "Successfully sent to Djazz! (Note: Server returned a malformed HTTP response, but upload is complete)"
+                    "Successfully sent to Bookdrop! (Note: Server returned a malformed HTTP response, but upload is complete)"
                 );
                 return Ok(());
             }
@@ -198,11 +206,11 @@ fn send_to_djazz(
     let status = response.status();
     let body = response.body_mut().read_to_string()?;
 
-    if status == http::StatusCode::OK {
-        println!("Successfully sent to Djazz: {body}");
-    } else {
-        eprintln!("Failed to send to Djazz (Status {status}): {body}");
+    if !status.is_success() {
+        bail!("bookdrop returned {status}: {body}")
     }
+
+    println!("Successfully sent to Bookdrop: {body}");
 
     Ok(())
 }
