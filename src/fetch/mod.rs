@@ -55,7 +55,7 @@ impl Fetcher<'_> {
         Ok(tok.sink)
     }
 
-    pub fn fetch_with_backoff(
+    fn fetch_with_backoff(
         &mut self,
         path: &Uri,
         mut sleep: impl FnMut(Duration),

@@ -1,15 +1,10 @@
 use std::{env, fs::File, io::Cursor, thread, time::Duration};
 
 use anyhow::{Context, Result, bail};
-use core::time;
 use epub_builder::{EpubBuilder, EpubContent, EpubVersion, ReferenceType, TocElement, ZipCommand};
-use html5ever::{
-    tendril::{ByteTendril, ReadExt},
-    tokenizer::{BufferQueue, TokenSink, Tokenizer, TokenizerOpts},
-};
 use http::Uri;
 use indicatif::{ProgressBar, ProgressStyle};
-use ureq::{Agent, BodyReader, unversioned::multipart::Form};
+use ureq::{Agent, unversioned::multipart::Form};
 
 mod fetch;
 
@@ -197,7 +192,7 @@ fn process_book_with_provider<P: fetch::Provider>(uri: &Uri, agent: &Agent) -> R
         bar: &bar,
         interval: Duration::from_millis(900),
     };
-    let info: fetch::BookInfo = process::<P::Link>(agent, uri)?.try_into()?;
+    let info: fetch::BookInfo = fetcher.process::<P::Link>(uri)?.try_into()?;
 
     book.add_author(info.author);
     let title = info.title;
@@ -228,8 +223,7 @@ fn process_book_with_provider<P: fetch::Provider>(uri: &Uri, agent: &Agent) -> R
         book.add_content(
             EpubContent::new(format!("{i}.xhtml"), Cursor::new(xhtml))
                 .title(chapter_title)
-                .reftype(ReferenceType::Text)
-                .child(TocElement::new(format!("{i}.xhtml#1"), chapter_title)),
+                .reftype(ReferenceType::Text),
         )?;
         bar.inc(1);
     }
@@ -243,52 +237,11 @@ fn process_book_with_provider<P: fetch::Provider>(uri: &Uri, agent: &Agent) -> R
     Ok(())
 }
 
-fn process<T: Default + TokenSink<Handle = ()>>(agent: &Agent, path: &Uri) -> Result<T> {
-    let mut resp = fetch_with_backoff(agent, path)?;
-    let mut chunk = ByteTendril::new();
-
-    resp.read_to_tendril(&mut chunk)?;
-
-    let input = BufferQueue::default();
-    input.push_back(
-        chunk
-            .try_reinterpret()
-            .map_err(|e| anyhow::Error::msg(format!("invalid UTF-8 at {path}: {e:?}")))?,
-    );
-
-    let sinker = T::default();
-    let tok = Tokenizer::new(sinker, TokenizerOpts::default());
-    let _ = tok.feed(&input);
-    tok.end();
-
-    Ok(tok.sink)
-}
-
-fn fetch_with_backoff(agent: &Agent, path: &Uri) -> Result<BodyReader<'static>> {
-    let mut retries = 3;
-    let mut delay = time::Duration::from_secs(3);
-
-    loop {
-        match agent.get(path).call() {
-            Ok(resp) => {
-                thread::sleep(time::Duration::from_millis(900));
-                return Ok(resp.into_body().into_reader());
-            }
-            Err(ureq::Error::StatusCode(400..=499)) if retries > 0 => {
-                thread::sleep(delay);
-                delay *= 3;
-                retries -= 1;
-            }
-            Err(e) => return Err(e.into()),
-        }
-    }
-}
-
 fn render_chapter<'a>(book: &str, chapter: &'a fetch::ChapterInfo) -> (&'a str, String) {
     fn escape(s: &str) -> String {
         s.replace('&', "&amp;")
             .replace('<', "&lt;")
-            .replace('>', "&gt")
+            .replace('>', "&gt;")
     }
 
     let heading = chapter.title.trim();
