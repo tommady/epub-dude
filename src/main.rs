@@ -1,7 +1,7 @@
 use std::{env, fs::File, io::Cursor, thread, time::Duration};
 
 use anyhow::{Context, Result, bail};
-use epub_builder::{EpubBuilder, EpubContent, EpubVersion, ReferenceType, TocElement, ZipCommand};
+use epub_builder::{EpubBuilder, EpubContent, EpubVersion, ReferenceType, ZipCommand};
 use http::Uri;
 use indicatif::{ProgressBar, ProgressStyle};
 use ureq::{Agent, unversioned::multipart::Form};
